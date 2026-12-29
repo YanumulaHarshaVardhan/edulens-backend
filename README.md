@@ -1,165 +1,128 @@
 # EduLens Student Living Profile API
 
-A small, focused backend REST API built for the **EduLens Founding Internship Program – Backend Engineer Intern** assessment.
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi&logoColor=white)
+![SQLAlchemy 2.0](https://img.shields.io/badge/SQLAlchemy-2.0-D71F00)
+![Pydantic v2](https://img.shields.io/badge/Pydantic-v2-E92063)
+![SQLite](https://img.shields.io/badge/SQLite-WAL%20Mode-003B57?logo=sqlite&logoColor=white)
+![Tests](https://img.shields.io/badge/pytest-22%20passed-2EA44F)
 
-It converts unstructured natural-language student notes into structured, history-preserving student profiles covering **skills**, **interests**, **experiences**, and **career goals**—with **exactly two business endpoints**, zero required paid API keys, strict input/AI validation, semantic prompt-injection guardrails, and atomic relational storage.
+> **"Google Maps for student journeys"** — A focused REST API that turns short, natural-language student notes into a structured, living profile (**skills**, **interests**, **experiences**, and **career goals**) without losing history or creating duplicates.
+
+Built for the **EduLens Founding Internship Program – Backend Engineer Intern** assessment.
+Runs **100% offline with zero paid API keys** out of the box, with optional **Google Gemini** extraction.
 
 ---
 
-## Architecture & Data Flow
+## Example: Natural-Language Note → Living Profile
 
-```mermaid
-flowchart LR
-    C["Client / Swagger UI"] --> R["FastAPI Routes\n(app/routes/students.py)"]
-    R --> V["Pydantic v2 Validation\n(app/schemas.py)"]
-    V --> S["Profile Service\n(app/services/profile_service.py)"]
-    S -->|"1. Short read:\ncheck note SHA-256"| DB[("SQLite\n(WAL + FK enabled)")]
-    S -->|"2. Extract outside\nDB write lock"| E{"Extractor\n(app/services/extractor.py)"}
-    E -->|"GEMINI_API_KEY set"| G["Gemini REST API\n(httpx + JSON mode)"]
-    E -->|"Offline / rules mode"| RB["Rule-Based Extractor\n(deterministic regex)"]
-    G --> EV["Strict Schema +\nSemantic Guards"]
-    RB --> EV
-    EV -->|"3. Atomic transaction\n(bounded retry on race)"| DB
+**Input (`POST /students/stu_001/updates`):**
+```text
+"I dropped biology club, built a Discord bot in TypeScript, and now want a remote backend internship."
 ```
 
-**Request flow for `POST /students/{id}/updates`:**
-1. Validate student ID (`^[a-zA-Z0-9_-]{1,64}$`, normalized lowercase) and note (non-empty, ≤ 2,000 chars stripped).
-2. Run a short read to check if `(student_id, sha256(normalized_note))` already exists. Release the snapshot (`db.rollback()`) before external network I/O so no SQLite lock is held during Gemini calls.
-3. Run **Gemini** (via `httpx` REST call with `x-goog-api-key` header, `maxOutputTokens: 1024`, case-insensitive `<student_note>` tag escaping, and strict timeout) or the **offline rule-based extractor**.
-4. Validate extracted JSON strictly against `ExtractionResult` (`extra="forbid"`, narrow operation enum) **and** run semantic safety guards requiring explicit intent + lexical grounding for destructive ops (`remove_interest`, `replace_goal`). On failure, return `502`/`503`/`504` and **do not modify the database**.
-5. Persist the student (auto-created if new), note, item updates, and append-only audit log inside **one atomic database transaction** with bounded retry for expected SQLite lock/unique-race conflicts.
-
----
-
-## Technology Stack
-
-- **Python 3.11+**
-- **FastAPI** + **Uvicorn** (auto-generated Swagger UI at `/docs`)
-- **SQLite** (WAL mode, `foreign_keys = ON`, `busy_timeout = 5000`)
-- **SQLAlchemy 2.0 ORM** (with explicit UTC `TypeDecorator` timestamps)
-- **Pydantic v2**
-- **httpx** (Gemini REST API client + `MockTransport` in tests)
-- **python-dotenv**
-- **Pytest**
-
----
-
-## Database Design
-
-Four normalized relational tables separate current profile state from immutable history:
-
-| Table | Purpose | Key Constraints & Indexes |
+**What the API does atomically:**
+| Category | Action | Result |
 |---|---|---|
-| `students` | Canonical student record for referential integrity and reliable 404 checks. | `PK (id)` |
-| `student_notes` | Immutable log of submitted raw notes and which extractor ran. | `FK (student_id)`, `UNIQUE (student_id, content_hash)`, `INDEX (student_id, created_at)` |
-| `profile_items` | Current structured state (`skill`, `interest`, `experience`, `goal`). | `FK (student_id)`, `UNIQUE (student_id, category, normalized_value)`, `CHECK category`, `INDEX (student_id, category, is_active)` |
-| `profile_changes` | Append-only audit trail (`added`, `removed`, `reactivated`) linking each change to its source note. | `FK (student_id)`, `FK (note_id)`, `FK (profile_item_id)`, `CHECK action`, `INDEX (student_id, created_at)` |
-
-All timestamps are stored and returned as **timezone-aware UTC ISO-8601 strings** (e.g., `2026-12-29T04:15:00.123456+00:00`).
-
-### Why all four tables are necessary
-- **Without `students`**: No canonical parent row for FK integrity, timestamps, or distinguishing `200 OK` vs `404 Not Found` for a student whose only note had zero extractable updates.
-- **Without `student_notes`**: You would duplicate `raw_text` onto every `profile_changes` row, lose `(student_id, content_hash)` duplicate-note protection, and lose no-op notes.
-- **Without `profile_items` (pure event sourcing)**: Every `GET /profile` would replay all historical events, and the DB couldn't enforce `UNIQUE (student_id, category, normalized_value)`.
-- **Without `profile_changes`**: State updates would overwrite history and lose which note caused each change.
+| Skill | `added` | `TypeScript` *(deduplicated case-insensitively)* |
+| Interest | `removed` | `Biology Club` *(soft-deactivated, history preserved)* |
+| Experience | `added` | `Built a Discord bot in TypeScript` |
+| Goal | `removed` → `added` | Old goal deactivated → `Remote backend internship` active |
+| Audit log | recorded | Every change linked to the original note & UTC timestamp |
 
 ---
 
-## Setup & Installation
+## Quickstart (60 Seconds, No API Key Needed)
 
-### 1. Create and activate a virtual environment
+### 1. Clone & create a virtual environment
 
 **Windows (PowerShell):**
 ```powershell
-# Use py -3.12 if "python" opens the Microsoft Store stub on your machine
+# Use "py -3.12" if "python" opens the Microsoft Store stub
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+Copy-Item .env.example .env
 ```
 
 **macOS / Linux:**
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-```
-
-### 2. Install dependencies
-```bash
 pip install -r requirements.txt
-```
-
-### 3. Configure environment variables
-
-**Windows (PowerShell):**
-```powershell
-Copy-Item .env.example .env
-```
-
-**macOS / Linux:**
-```bash
 cp .env.example .env
 ```
 
-| Variable | Default | Description |
-|---|---|---|
-| `DATABASE_URL` | `sqlite:///./edulens.db` | SQLAlchemy database URL |
-| `EXTRACTOR_MODE` | `auto` | `auto` (Gemini if key set, else rules), `gemini`, or `rules` |
-| `GEMINI_API_KEY` | *(empty)* | Optional Google Gemini API key (keep ONLY in local `.env`) |
-| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Active Gemini model name (`gemini-2.0-flash` is EOL; `gemini-2.5-flash` is deprecated) |
-| `GEMINI_TIMEOUT_SECONDS` | `10.0` | Strict HTTP timeout for Gemini calls |
-| `MAX_NOTE_LENGTH` | `2000` | Max stripped note length (~300–350 words) |
-| `MAX_RAW_NOTE_LENGTH` | `4000` | Max raw note length before stripping whitespace |
+### 2. Start the server
 
-> **Security note:** Never put real API keys in `.env.example` or commit `.env`.
-
-### 4. Run offline (no API key required)
-Leave `GEMINI_API_KEY=` blank (default `EXTRACTOR_MODE=auto`). The API automatically uses the deterministic `RuleBasedExtractor` with zero external network calls or paid keys.
-
-### 5. Enable Gemini extraction (optional)
-Add your key to your local `.env`:
-```env
-EXTRACTOR_MODE=gemini
-GEMINI_API_KEY=your_gemini_api_key_here
-GEMINI_MODEL=gemini-3.5-flash-lite
-```
-The key is sent in the `x-goog-api-key` HTTP header (never in URL query strings) and is never echoed in API responses or errors.
-
-### 6. Start the FastAPI server
-
-Inside an activated `.venv`:
 ```bash
 uvicorn app.main:app --reload
 ```
-Or directly on Windows without activating `.venv`:
-```powershell
-py -3.12 -m uvicorn app.main:app --reload
-```
-- **API base URL:** `http://127.0.0.1:8000`
-- **Swagger UI:** `http://127.0.0.1:8000/docs`
+*(Or on Windows without activating `.venv`: `py -3.12 -m uvicorn app.main:app --reload`)*
+
+### 3. Open interactive docs
+
+- **Swagger UI:** http://127.0.0.1:8000/docs
+- **API Base URL:** http://127.0.0.1:8000
+
+> Leave `GEMINI_API_KEY=` blank in `.env` to run offline using the built-in rule-based extractor.
 
 ---
 
-## API Usage & Examples
+## Architecture & Request Flow
 
-This service implements **exactly two business endpoints**:
+```mermaid
+flowchart LR
+    A["Client / Swagger UI"] --> B["FastAPI Routes\n(students.py)"]
+    B --> C["Pydantic v2\nInput Validation"]
+    C --> D["Profile Service\n(profile_service.py)"]
+    D -->|"1. Short read:\nSHA-256 note check"| DB[("SQLite\nWAL + Foreign Keys")]
+    D -->|"2. Extract OUTSIDE\nDB write lock"| E{"Extractor"}
+    E -->|"API key set"| G["Gemini REST API\n(httpx + timeout)"]
+    E -->|"No key / offline"| R["Rule-Based\nExtractor"]
+    G --> V["Strict Schema +\nSemantic Guards"]
+    R --> V
+    V -->|"3. Single atomic\nDB transaction"| DB
+```
 
-### 1. `POST /students/{id}/updates`
+**Why this flow matters:**
+1. **No DB locks during network calls** — the short duplicate-note read closes (`db.rollback()`) before calling Gemini.
+2. **All-or-nothing writes** — invalid AI output or semantic safety failures abort with `502` before touching the database.
+3. **Safe concurrency** — SQLite WAL mode, `busy_timeout = 5000`, and bounded retries handle simultaneous updates cleanly.
 
-**curl (macOS / Linux / Git Bash):**
+---
+
+## API Reference (Exactly 2 Business Endpoints)
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `POST` | `/students/{student_id}/updates` | Submit a natural-language note, auto-create student if missing, update profile atomically |
+| `GET` | `/students/{student_id}/profile` | Read active profile + recent change history (`?history_limit=20`, range `1–100`) |
+
+### `POST /students/{student_id}/updates`
+
+<details open>
+<summary><b>curl (macOS / Linux / Git Bash)</b></summary>
+
 ```bash
 curl -X POST "http://127.0.0.1:8000/students/stu_001/updates" \
   -H "Content-Type: application/json" \
   -d '{"note": "I learned Python and built a chatbot using FastAPI."}'
 ```
+</details>
 
-**PowerShell (Windows):**
+<details>
+<summary><b>PowerShell (Windows)</b></summary>
+
 ```powershell
 Invoke-RestMethod -Method Post `
   -Uri "http://127.0.0.1:8000/students/stu_001/updates" `
   -ContentType "application/json" `
   -Body '{"note": "I learned Python and built a chatbot using FastAPI."}' | ConvertTo-Json -Depth 5
 ```
+</details>
 
-**Example response (`200 OK`):**
+**Response (`200 OK`):**
 ```json
 {
   "student_id": "stu_001",
@@ -168,61 +131,35 @@ Invoke-RestMethod -Method Post `
   "duplicate_note": false,
   "extractor_used": "rules",
   "changes_applied": [
-    {
-      "category": "skill",
-      "action": "added",
-      "previous_value": null,
-      "new_value": "Python"
-    },
-    {
-      "category": "skill",
-      "action": "added",
-      "previous_value": null,
-      "new_value": "FastAPI"
-    },
-    {
-      "category": "experience",
-      "action": "added",
-      "previous_value": null,
-      "new_value": "Built a chatbot using FastAPI"
-    }
+    { "category": "skill", "action": "added", "previous_value": null, "new_value": "Python" },
+    { "category": "skill", "action": "added", "previous_value": null, "new_value": "FastAPI" },
+    { "category": "experience", "action": "added", "previous_value": null, "new_value": "Built a chatbot using FastAPI" }
   ],
   "skipped_operations": [],
   "message": "Applied 3 profile change(s)."
 }
 ```
+> Submitting the same note again returns `200 OK` with `"duplicate_note": true` and `"changes_applied": []` (idempotent retry safety).
 
-### 2. `GET /students/{id}/profile`
+---
 
-Optional query parameter: `?history_limit=20` (range `1–100`).
+### `GET /students/{student_id}/profile`
 
 ```bash
-curl "http://127.0.0.1:8000/students/stu_001/profile"
+curl "http://127.0.0.1:8000/students/stu_001/profile?history_limit=20"
 ```
 
-**Example response (`200 OK`):**
+**Response (`200 OK`):**
 ```json
 {
   "student_id": "stu_001",
   "skills": [
-    {
-      "value": "Python",
-      "created_at": "2026-12-29T04:15:00.123456+00:00",
-      "updated_at": "2026-12-29T04:15:00.123456+00:00"
-    },
-    {
-      "value": "FastAPI",
-      "created_at": "2026-12-29T04:15:00.124100+00:00",
-      "updated_at": "2026-12-29T04:15:00.124100+00:00"
-    }
+    { "value": "Python", "created_at": "2026-12-29T04:15:00.123456+00:00", "updated_at": "2026-12-29T04:15:00.123456+00:00" },
+    { "value": "FastAPI", "created_at": "2026-12-29T04:15:00.124100+00:00", "updated_at": "2026-12-29T04:15:00.124100+00:00" }
   ],
   "interests": [],
   "experiences": [
-    {
-      "value": "Built a chatbot using FastAPI",
-      "created_at": "2026-12-29T04:15:00.124100+00:00",
-      "updated_at": "2026-12-29T04:15:00.124100+00:00"
-    }
+    { "value": "Built a chatbot using FastAPI", "created_at": "2026-12-29T04:15:00.124100+00:00", "updated_at": "2026-12-29T04:15:00.124100+00:00" }
   ],
   "goals": [],
   "recent_changes": [
@@ -244,44 +181,169 @@ curl "http://127.0.0.1:8000/students/stu_001/profile"
 }
 ```
 
-### Error status codes
-- `400 Bad Request` — malformed JSON body
-- `404 Not Found` — student does not exist on `GET /profile`
-- `409 Conflict` — concurrent SQLite write conflict after bounded retries
-- `422 Unprocessable Entity` — empty/whitespace note, note too long, extra fields, or invalid student ID
-- `502 Bad Gateway` — Gemini returned malformed JSON, schema-invalid ops, or suspicious destructive ops blocked by semantic guards
-- `503 Service Unavailable` — Gemini unreachable or returned an HTTP error
-- `504 Gateway Timeout` — Gemini request timed out
-- `500 Internal Server Error` — unexpected database error (rolled back atomically; never disguised as `409`)
+### Error Responses
+
+| Status | Meaning |
+|---|---|
+| `400` | Malformed JSON request body |
+| `404` | Student not found (`GET /profile`) |
+| `409` | Concurrent SQLite write conflict after bounded retries |
+| `422` | Empty/whitespace note, note > 2,000 chars, extra fields, or invalid student ID |
+| `502` | Invalid AI JSON, disallowed operation, or suspicious destructive op blocked by semantic guard |
+| `503` | Gemini API unavailable or returned an HTTP error |
+| `504` | Gemini API request timed out |
+| `500` | Unexpected database error (rolled back atomically) |
 
 ---
 
-## Running Automated Tests
+## Database Design
 
-Tests use isolated temporary SQLite databases (never touching `edulens.db`) and mock Gemini via `httpx.MockTransport`—no internet access or API key needed.
+```mermaid
+erDiagram
+    students ||--o{ student_notes : "writes"
+    students ||--o{ profile_items : "owns"
+    students ||--o{ profile_changes : "tracks"
+    student_notes ||--o{ profile_changes : "triggers"
+    profile_items ||--o{ profile_changes : "logs"
+
+    students {
+        string id PK
+        datetime created_at
+        datetime updated_at
+    }
+    student_notes {
+        int id PK
+        string student_id FK
+        text raw_text
+        string content_hash
+        string extractor_used
+        datetime created_at
+    }
+    profile_items {
+        int id PK
+        string student_id FK
+        string category
+        string value
+        string normalized_value
+        bool is_active
+        datetime created_at
+        datetime updated_at
+    }
+    profile_changes {
+        int id PK
+        string student_id FK
+        int note_id FK
+        int profile_item_id FK
+        string action
+        string previous_value
+        string new_value
+        bool previous_active
+        bool new_active
+        datetime created_at
+    }
+```
+
+**Key constraints & guarantees:**
+- `student_notes`: `UNIQUE (student_id, content_hash)` prevents duplicate notes atomically.
+- `profile_items`: `UNIQUE (student_id, category, normalized_value)` prevents casing/whitespace duplicates; `CHECK` enforces valid categories (`skill`, `interest`, `experience`, `goal`).
+- `profile_changes`: Append-only log (`added`, `removed`, `reactivated`) indexed by `(student_id, created_at)`.
+- Timestamps: Custom SQLAlchemy `UTCDateTime` `TypeDecorator` guarantees explicit `+00:00` UTC ISO-8601 output even on SQLite.
+
+**Why all 4 tables?**
+- `students` anchors foreign keys and cleanly separates `200 OK` vs `404 Not Found` (even for no-op notes).
+- `student_notes` avoids duplicating raw note text across every change row and enforces note deduplication.
+- `profile_items` gives fast reads of active state + DB-level uniqueness constraints.
+- `profile_changes` preserves complete history of *what* changed, *when*, and *which note* caused it.
+
+---
+
+## Configuration & Gemini Mode
+
+Copy `.env.example` → `.env` (never commit `.env` or place real keys in `.env.example`).
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATABASE_URL` | `sqlite:///./edulens.db` | SQLAlchemy database URL |
+| `EXTRACTOR_MODE` | `auto` | `auto` (Gemini if key set, else rules), `gemini`, or `rules` |
+| `GEMINI_API_KEY` | *(empty)* | Optional Gemini API key (stored **only** in local `.env`) |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Active Gemini model (`gemini-2.0-flash` is EOL; `gemini-2.5-flash` is deprecated) |
+| `GEMINI_TIMEOUT_SECONDS` | `10.0` | HTTP timeout for Gemini requests |
+| `MAX_NOTE_LENGTH` | `2000` | Max stripped note length (~300–350 words) |
+| `MAX_RAW_NOTE_LENGTH` | `4000` | Max raw payload length before stripping |
+
+**Enable Gemini (optional):**
+```env
+EXTRACTOR_MODE=gemini
+GEMINI_API_KEY=your_gemini_api_key_here
+GEMINI_MODEL=gemini-3.5-flash-lite
+```
+
+---
+
+## Project Structure
+
+```text
+edulens/
+├── app/
+│   ├── main.py                  # FastAPI entrypoint, lifespan init, JSON/422 error handler
+│   ├── config.py                # Environment settings loader
+│   ├── database.py              # Engine, SQLite WAL/FK/busy_timeout pragmas, sessions
+│   ├── models.py                # 4 ORM tables + UTCDateTime TypeDecorator
+│   ├── schemas.py               # Strict Pydantic v2 API & extraction schemas
+│   ├── routes/
+│   │   └── students.py          # Exactly 2 endpoints: POST /updates, GET /profile
+│   └── services/
+│       ├── extractor.py         # GeminiExtractor (httpx) + RuleBasedExtractor
+│       └── profile_service.py   # Dedupe, semantic guards, retries, atomic persistence
+├── tests/
+│   ├── conftest.py              # Isolated temp SQLite DB fixtures (never touches edulens.db)
+│   └── test_students.py         # 6 test functions (22 cases)
+├── .env.example                 # Safe template with empty GEMINI_API_KEY=
+├── .gitignore                   # Excludes .env, *.db*, venvs, caches, .github/modernize/
+├── requirements.txt             # Minimal dependencies, zero unused packages
+├── AI_WORKFLOW.md               # Honest AI workflow, bugs caught & 50k-user scaling plan
+└── README.md
+```
+
+---
+
+## Running Tests
+
+Tests run completely offline with isolated temporary SQLite databases and mocked Gemini calls (`httpx.MockTransport`).
 
 ```bash
 pytest -v
 ```
-*(Or `py -3.12 -m pytest -v` on Windows without activating `.venv`.)*
+*(Windows without activated `.venv`: `py -3.12 -m pytest -v`)*
 
-The suite covers:
-1. `test_submit_note_and_retrieve_profile` — 404 handling, auto-create, lowercase ID normalization, explicit UTC timestamps, and `source_note` linkage.
-2. `test_duplicates_conflicts_and_history_preservation` — SHA-256 duplicate idempotency, case-insensitive skill dedupe, original assessment example, interest drop/reactivate, single-goal pivot, **multi-goal bulk-wipe guard**, and no-op note recording.
-3. `test_invalid_inputs_and_malformed_ai_output_do_not_corrupt_db` — parameterized checks for invalid requests, malformed AI JSON, disallowed ops, **semantic prompt-injection attacks**, Gemini `503`, and Gemini timeout.
-4. `test_mocked_gemini_success_and_prompt_hardening` — happy-path mocked Gemini response, `x-goog-api-key` header safety, `maxOutputTokens`, and case-insensitive `</STUDENT_NOTE>` escaping.
-5. `test_rule_based_extractor_regressions` — parameterized checks for `"go"` verb false positive, `"not Rust"` negation, compound `"dropped A and B"`, goal leading-word stripping, `"now want ... which also pays well"`, and the original example.
-6. `test_concurrent_new_student_updates_succeed_without_lost_data` — 8 simultaneous distinct notes and 8 simultaneous duplicate notes against a brand-new student on SQLite.
+**Latest verified run: `22 passed in 0.94s`**
+
+| Test Function | What It Verifies |
+|---|---|
+| `test_submit_note_and_retrieve_profile` | `404` on unknown student, auto-create, lowercase ID normalization, explicit UTC timestamps, `source_note` linkage |
+| `test_duplicates_conflicts_and_history_preservation` | Duplicate-note idempotency, case-insensitive skills, original EduLens example, interest drop/reactivate, single-goal pivot, **bulk-goal-wipe guard**, no-op notes |
+| `test_invalid_inputs_and_malformed_ai_output_do_not_corrupt_db` | Empty/whitespace/overlong notes, malformed JSON, extra fields, bad student ID, malformed AI JSON, disallowed op, **semantic prompt injections**, HTTP `503`, timeout |
+| `test_mocked_gemini_success_and_prompt_hardening` | Happy-path Gemini extraction, `x-goog-api-key` header (not URL), `maxOutputTokens: 1024`, case-insensitive `</STUDENT_NOTE>` escaping |
+| `test_rule_based_extractor_regressions` | `"go"` verb false positive, `"not Rust"` negation, compound `"dropped A and B"`, goal prefix cleanup, `"now want ... which also pays well"`, original example |
+| `test_concurrent_new_student_updates_succeed_without_lost_data` | **8 simultaneous distinct notes** (8/8 OK, 0 lost) + **8 simultaneous duplicates** (1 row, 7 idempotent) on SQLite |
 
 ---
 
-## Engineering Decisions & Known Limitations
+## Security & Engineering Decisions
 
-- **Defense-in-depth, not 100% prompt-injection immunity:** Wrapping student notes, escaping XML tag variants case-insensitively, capping `maxOutputTokens`, enforcing strict Pydantic schemas (`extra="forbid"`), and running semantic intent/lexical-grounding guards on destructive operations dramatically reduce blast radius. **However, no prompt or lexical filter can guarantee complete prompt-injection immunity for LLM outputs.**
-- **No silent fallback from Gemini to rules:** Returning `502`/`503`/`504` prevents quietly applying weaker regex guesses when the caller expects Gemini.
-- **Bulk goal deactivation guard:** An unspecified `replace_goal` (`previous_value: null`) replaces an existing goal only when 1 active goal exists; if 2+ goals are active, it preserves existing goals and adds the new one rather than wiping everything.
-- **`RuleBasedExtractor` limits:** Lightweight deterministic helper covering common phrasing, simple skill negation (`not Rust`), Go context matching, and compound drops (`dropped A and B`). It will still miss subtle paraphrasing, implied skills, or complex nested negations.
-- **Exact-string deduplication only:** `"TypeScript"` and `"typescript"` merge cleanly; semantically identical phrasing (e.g., `"Discord bot"` vs `"bot for Discord"`) requires embeddings or LLM-assisted matching at larger scale.
-- **Single-node SQLite concurrency:** WAL mode, `busy_timeout=5000`, and bounded retries handle light concurrency cleanly (8/8 verified), but sustained multi-writer production load should migrate to PostgreSQL with row-level locking (`SELECT ... FOR UPDATE`).
-#   e d u l e n s - b a c k e n d  
- 
+- **No silent Gemini fallback:** Failures return `502`/`503`/`504` rather than quietly running weaker regex rules.
+- **Prompt-injection defense-in-depth:** API key sent in `x-goog-api-key` header, `</student_note>` tags escaped case-insensitively, `maxOutputTokens: 1024`, strict `extra="forbid"` Pydantic schema, explicit-intent + lexical-grounding guards on destructive ops (`remove_interest`, `replace_goal`), and a multi-goal bulk-wipe guard. *(Reduces blast radius; no prompt/lexical filter guarantees 100% LLM prompt-injection immunity.)*
+- **Narrow error handling:** Retries expected SQLite lock/unique-constraint races with bounded backoff while letting unexpected constraint errors fail loudly as `500`.
+- **Intentional non-goals:** No frontend, login/JWT, extra CRUD endpoints, Docker bloat, or unused dependencies.
+
+## Known Limitations & Next Steps
+
+- **Rule-based extractor** is intentionally lightweight—misses implied skills, nuanced paraphrasing, and complex nested negation. Use Gemini mode for richer notes.
+- **Exact-string deduplication** merges `"TypeScript"` / `"typescript"` cleanly, not paraphrases like `"Discord bot"` vs `"bot for Discord"`.
+- **Scaling to 50,000 students** (detailed in [AI_WORKFLOW.md](AI_WORKFLOW.md)): move Gemini calls behind a background queue (`202 Accepted`), migrate SQLite → PostgreSQL with `SELECT ... FOR UPDATE` per student, and maintain a golden evaluation set before prompt/model updates.
+
+---
+
+## Tech Stack
+
+`Python 3.11+` · `FastAPI` · `Uvicorn` · `SQLAlchemy 2.0` · `Pydantic v2` · `SQLite (WAL)` · `httpx` · `python-dotenv` · `pytest`
